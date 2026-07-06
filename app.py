@@ -9,6 +9,7 @@ import os
 import io
 import requests
 import re
+from html import unescape
 
 try:
     from pykrx import stock as krx_stock
@@ -1387,6 +1388,7 @@ def make_summary_row(ticker):
 
         if df.empty:
             return {
+                "종목명": get_display_name(ticker),
                 "종목코드": ticker,
                 "상태": "데이터 없음",
                 "소스": source
@@ -1396,6 +1398,7 @@ def make_summary_row(ticker):
 
         if len(df) < 2:
             return {
+                "종목명": get_display_name(ticker),
                 "종목코드": ticker,
                 "상태": "데이터 부족",
                 "소스": source
@@ -1413,6 +1416,7 @@ def make_summary_row(ticker):
         score, _ = calculate_score(df)
 
         return {
+            "종목명": get_display_name(ticker),
             "종목코드": ticker,
             "기준일": str(latest_date),
             "소스": source,
@@ -1439,6 +1443,7 @@ def make_summary_row(ticker):
 
     except Exception as e:
         return {
+            "종목명": get_display_name(ticker),
             "종목코드": ticker,
             "상태": f"오류: {str(e)[:50]}"
         }
@@ -1457,9 +1462,9 @@ def build_recent_summary(tickers):
 # 전체 종목 스크리닝 - 대상 종목 리스트 조회
 # -----------------------------
 @st.cache_data(ttl=60 * 60 * 6)
-def get_naver_market_tickers(market: str = "KOSPI"):
+def get_naver_market_ticker_rows(market: str = "KOSPI"):
     """pykrx가 막히거나 실패할 때 사용하는 국내 종목 리스트 fallback입니다.
-    네이버 시가총액 페이지는 기본적으로 시총 순서라 스크리닝 우선순위용으로도 무난합니다.
+    네이버 시가총액 페이지에서 종목코드와 종목명을 함께 가져옵니다.
     """
     sosok_map = {"KOSPI": "0", "KOSDAQ": "1"}
     sosok = sosok_map.get(market)
@@ -1474,23 +1479,33 @@ def get_naver_market_tickers(market: str = "KOSPI"):
         )
     }
 
-    tickers = []
+    rows = []
     seen = set()
 
     # page 수는 시장별로 바뀌므로 넉넉히 돌리되, 새 코드가 없는 페이지가 나오면 중단합니다.
-    for page in range(1, 80):
+    for page in range(1, 120):
         try:
             url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page={page}"
             resp = requests.get(url, timeout=10, headers=headers)
             resp.raise_for_status()
-            codes = re.findall(r"code=(\d{6})", resp.text)
+
+            matches = re.findall(
+                r'<a[^>]+href="/item/main\.naver\?code=(\d{6})"[^>]*>(.*?)</a>',
+                resp.text,
+                flags=re.S,
+            )
 
             new_count = 0
-            for code in codes:
-                if code not in seen:
-                    seen.add(code)
-                    tickers.append(code)
-                    new_count += 1
+            for code, raw_name in matches:
+                if code in seen:
+                    continue
+                name = re.sub(r"<.*?>", "", raw_name)
+                name = unescape(name).strip()
+                if not name:
+                    name = code
+                seen.add(code)
+                rows.append({"code": code, "name": name, "market": market})
+                new_count += 1
 
             if new_count == 0:
                 break
@@ -1498,22 +1513,44 @@ def get_naver_market_tickers(market: str = "KOSPI"):
         except Exception:
             break
 
-    return tickers
+    return rows
+
+
+@st.cache_data(ttl=60 * 60 * 6)
+def get_naver_market_tickers(market: str = "KOSPI"):
+    return [row["code"] for row in get_naver_market_ticker_rows(market)]
+
+
+@st.cache_data(ttl=60 * 60 * 6)
+def get_naver_code_name_map(market: str = "ALL"):
+    markets = []
+    if market in ("KOSPI", "ALL"):
+        markets.append("KOSPI")
+    if market in ("KOSDAQ", "ALL"):
+        markets.append("KOSDAQ")
+
+    code_name = {}
+    for m in markets:
+        for row in get_naver_market_ticker_rows(m):
+            code_name[row["code"]] = row["name"]
+    return code_name
 
 
 @st.cache_data(ttl=60 * 60 * 6)
 def get_krx_universe(market: str = "ALL", sort_by_cap: bool = True):
-    """코스피/코스닥 전체 종목코드 리스트.
+    """코스피/코스닥/코넥스 전체 종목코드 리스트.
     1순위 pykrx, 2순위 네이버 시가총액 페이지 fallback으로 가져옵니다.
     Streamlit Cloud에서 pykrx/KRX가 막히는 경우에도 국내 종목 리스트가 비지 않도록 보강했습니다.
     """
     today = get_krx_base_date()
     markets = []
 
-    if market in ("KOSPI", "ALL"):
+    if market in ("KOSPI", "ALL", "ALL_KOREA"):
         markets.append("KOSPI")
-    if market in ("KOSDAQ", "ALL"):
+    if market in ("KOSDAQ", "ALL", "ALL_KOREA"):
         markets.append("KOSDAQ")
+    if market in ("KONEX", "ALL_KOREA"):
+        markets.append("KONEX")
 
     tickers_by_market = {m: [] for m in markets}
 
@@ -1528,7 +1565,7 @@ def get_krx_universe(market: str = "ALL", sort_by_cap: bool = True):
                 except Exception:
                     tickers_by_market[m] = []
 
-    # 2차: 네이버 시가총액 페이지 fallback
+    # 2차: 네이버 시가총액 페이지 fallback (코스피/코스닥)
     for m in markets:
         if not tickers_by_market.get(m):
             tickers_by_market[m] = get_naver_market_tickers(m)
@@ -1705,6 +1742,10 @@ def build_screening_universe(universe_choice: str, custom_text: str = ""):
         return get_krx_universe("KOSDAQ")
     elif universe_choice == "코스피+코스닥 전체":
         return get_krx_universe("ALL")
+    elif universe_choice == "코넥스 전체":
+        return get_krx_universe("KONEX")
+    elif universe_choice == "국내 전체(코스피+코스닥+코넥스)":
+        return get_krx_universe("ALL_KOREA")
     elif universe_choice == "미국 S&P500":
         return get_sp500_tickers()
     elif universe_choice == "미국 나스닥·NYSE 전체":
@@ -1819,7 +1860,10 @@ def build_screen_result_row(ticker: str, df: pd.DataFrame, source: str):
 
     score, _ = calculate_score(df)
 
+    display_name = get_display_name(ticker)
+
     return {
+        "종목명": display_name,
         "종목코드": ticker,
         "기준일": str(latest_date),
         "종가": f"{close:,.2f}" if not is_korean_ticker(ticker) else f"{close:,.0f}",
@@ -1867,25 +1911,161 @@ def search_stock_by_name(query: str, max_results: int = 10):
 
 
 @st.cache_data(ttl=60 * 60 * 12)
-def get_krx_name_map():
-    """pykrx로 한국 전체 종목명 → 종목코드 매핑 (12시간 캐싱)"""
-    if krx_stock is None:
-        return {}
+def get_krx_code_name_map():
+    """한국 종목코드 → 종목명 매핑.
+    pykrx가 실패해도 네이버 시가총액 페이지로 코스피/코스닥 종목명을 보강합니다.
+    """
+    code_name = {}
     today = get_krx_base_date()
-    name_map = {}
-    for market in ["KOSPI", "KOSDAQ"]:
-        try:
-            tickers = krx_stock.get_market_ticker_list(today, market=market)
+
+    if krx_stock is not None:
+        for market in ["KOSPI", "KOSDAQ", "KONEX"]:
+            try:
+                tickers = krx_stock.get_market_ticker_list(today, market=market)
+            except Exception:
+                try:
+                    tickers = krx_stock.get_market_ticker_list(market=market)
+                except Exception:
+                    tickers = []
+
             for t in tickers:
                 try:
                     nm = krx_stock.get_market_ticker_name(t)
                     if nm:
-                        name_map[nm] = t
+                        code_name[str(t).zfill(6)] = nm
                 except Exception:
                     continue
+
+    # 네이버 fallback은 코스피/코스닥 지원
+    try:
+        naver_map = get_naver_code_name_map("ALL")
+        for code, name in naver_map.items():
+            code_name.setdefault(code, name)
+    except Exception:
+        pass
+
+    return code_name
+
+
+@st.cache_data(ttl=60 * 60 * 12)
+def get_krx_name_map():
+    """한국 종목명 → 종목코드 매핑. 종목명 검색용."""
+    code_name = get_krx_code_name_map()
+    return {name: code for code, name in code_name.items() if name and code}
+
+
+@st.cache_data(ttl=60 * 60 * 12)
+def get_sp500_name_map():
+    """S&P500 종목코드 → 종목명 매핑."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # 1차: slickcharts
+    try:
+        resp = requests.get("https://www.slickcharts.com/sp500", timeout=15, headers=headers)
+        resp.raise_for_status()
+        tables = pd.read_html(io.StringIO(resp.text))
+        for df in tables:
+            df.columns = [str(c).strip() for c in df.columns]
+            sym_col = next((c for c in df.columns if c.lower() in ("symbol", "ticker")), None)
+            name_col = next((c for c in df.columns if c.lower() in ("company", "name", "security")), None)
+            if sym_col and name_col:
+                out = {}
+                for _, row in df[[sym_col, name_col]].dropna().iterrows():
+                    sym = str(row[sym_col]).strip().upper().replace(".", "-")
+                    name = str(row[name_col]).strip()
+                    if sym and name:
+                        out[sym] = name
+                if len(out) > 400:
+                    return out
+    except Exception:
+        pass
+
+    # 2차: GitHub CSV
+    try:
+        resp = requests.get(
+            "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv",
+            timeout=15,
+            headers=headers,
+        )
+        resp.raise_for_status()
+        df = pd.read_csv(io.StringIO(resp.content.decode("utf-8-sig")))
+        df.columns = [str(c).strip() for c in df.columns]
+        sym_col = next((c for c in df.columns if c.lower() in ("symbol", "ticker")), None)
+        name_col = next((c for c in df.columns if c.lower() in ("name", "company", "security")), None)
+        if sym_col and name_col:
+            return {
+                str(row[sym_col]).strip().upper().replace(".", "-"): str(row[name_col]).strip()
+                for _, row in df[[sym_col, name_col]].dropna().iterrows()
+            }
+    except Exception:
+        pass
+
+    # 3차: 위키백과
+    try:
+        resp = requests.get("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", timeout=15, headers=headers)
+        resp.raise_for_status()
+        df = pd.read_html(io.StringIO(resp.text))[0]
+        return {
+            str(row["Symbol"]).strip().upper().replace(".", "-"): str(row["Security"]).strip()
+            for _, row in df[["Symbol", "Security"]].dropna().iterrows()
+        }
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=60 * 60 * 12)
+def get_us_name_map():
+    """미국 종목코드 → 종목명 매핑. S&P500 + Nasdaq Trader 파일 기반."""
+    name_map = {}
+    try:
+        name_map.update(get_sp500_name_map())
+    except Exception:
+        pass
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+    sources = [
+        ("https://ftp.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt", "Symbol"),
+        ("https://ftp.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt", "ACT Symbol"),
+    ]
+
+    for url, sym_col_name in sources:
+        try:
+            resp = requests.get(url, timeout=15, headers=headers)
+            resp.raise_for_status()
+            df = pd.read_csv(io.StringIO(resp.content.decode("utf-8-sig")), sep="|")
+            df.columns = [str(c).strip() for c in df.columns]
+            df = df[df.iloc[:, 0].astype(str).str.strip() != "File Creation Time"]
+
+            if "ETF" in df.columns:
+                df = df[df["ETF"].astype(str).str.strip().str.upper() == "N"]
+
+            sym_col = sym_col_name if sym_col_name in df.columns else next((c for c in df.columns if "symbol" in c.lower()), None)
+            name_col = next((c for c in df.columns if c.lower() in ("security name", "company name", "name")), None)
+            if not sym_col or not name_col:
+                continue
+
+            for _, row in df[[sym_col, name_col]].dropna().iterrows():
+                sym = str(row[sym_col]).strip().upper()
+                name = str(row[name_col]).strip()
+                if re.match(r"^[A-Z]{1,5}$", sym) and name:
+                    name_map.setdefault(sym, name)
         except Exception:
             continue
+
     return name_map
+
+
+def get_display_name(ticker: str):
+    """화면 표시용 종목명. 종목명을 못 찾으면 종목코드를 그대로 반환합니다."""
+    t = normalize_ticker(ticker)
+
+    if is_korean_ticker(t):
+        code = get_krx_code(t)
+        if code:
+            return get_krx_code_name_map().get(code, code)
+        return t
+
+    return get_us_name_map().get(t, t)
 
 
 def fuzzy_search_krx(query: str, name_map: dict, top_n: int = 8):
@@ -2681,7 +2861,7 @@ with st.expander("스크리닝 대상 / 조건 설정", expanded=True):
     with col_u1:
         universe_choice = st.selectbox(
             "스크리닝 대상",
-            ["코스피 전체", "코스닥 전체", "코스피+코스닥 전체", "미국 S&P500", "미국 나스닥·NYSE 전체", "직접 입력"]
+            ["코스피 전체", "코스닥 전체", "코스피+코스닥 전체", "코넥스 전체", "국내 전체(코스피+코스닥+코넥스)", "미국 S&P500", "미국 나스닥·NYSE 전체", "직접 입력"]
         )
 
         custom_universe_text = ""
@@ -2694,19 +2874,29 @@ with st.expander("스크리닝 대상 / 조건 설정", expanded=True):
     with col_u2:
         scan_period = st.selectbox("스캔용 조회 기간", ["6mo", "1y", "2y"], index=1, key="scan_period")
 
-        default_all_scan = universe_choice == "미국 S&P500"
+        default_all_scan = universe_choice != "직접 입력"
         scan_all = st.checkbox(
             "선택한 대상 전체 스캔",
             value=default_all_scan,
-            help="체크하면 S&P500은 약 500개 전체를 스캔합니다. 시간이 오래 걸릴 수 있습니다."
+            help="체크하면 코스피/코스닥/S&P500 등 선택한 대상의 전체 종목을 스캔합니다. 종목 수가 많으면 시간이 오래 걸릴 수 있습니다."
         )
 
+        default_scan_limit_map = {
+            "코스피 전체": 1000,
+            "코스닥 전체": 1800,
+            "코스피+코스닥 전체": 3000,
+            "코넥스 전체": 300,
+            "국내 전체(코스피+코스닥+코넥스)": 3500,
+            "미국 S&P500": 600,
+            "미국 나스닥·NYSE 전체": 1500,
+            "직접 입력": 100,
+        }
         max_scan = st.number_input(
-            "최대 스캔 종목 수",
+            "전체 스캔 해제 시 최대 스캔 종목 수",
             min_value=20,
-            max_value=3000,
-            value=500 if universe_choice == "미국 S&P500" else 100,
-            step=10,
+            max_value=6000,
+            value=default_scan_limit_map.get(universe_choice, 500),
+            step=50,
             disabled=scan_all,
             help="전체 스캔을 끄면 이 숫자만큼만 앞에서부터 스캔합니다."
         )
@@ -2798,7 +2988,7 @@ if run_screen:
             universe = build_screening_universe(universe_choice, custom_universe_text)
 
         if not universe:
-            if universe_choice in ("코스피 전체", "코스닥 전체", "코스피+코스닥 전체"):
+            if universe_choice in ("코스피 전체", "코스닥 전체", "코스피+코스닥 전체", "코넥스 전체", "국내 전체(코스피+코스닥+코넥스)"):
                 st.error(
                     "국내 종목 리스트를 불러오지 못했습니다. "
                     "pykrx와 네이버 시가총액 fallback이 모두 실패했습니다. 잠시 후 다시 시도하거나 직접 입력을 사용해주세요."
@@ -2825,6 +3015,8 @@ if run_screen:
                 universe = universe[:int(max_scan)]
 
             st.caption(f"불러온 종목 리스트: {total_universe_count}개 / 실제 스캔 대상: {len(universe)}개")
+            if scan_all and len(universe) > 1000:
+                st.info("전체 스캔은 종목 수가 많아 시간이 오래 걸릴 수 있습니다. 중간에 멈추면 전체 스캔을 끄고 최대 스캔 종목 수를 줄여서 다시 실행해보세요.")
 
             progress_bar = st.progress(0)
             status_text = st.empty()
@@ -2835,7 +3027,8 @@ if run_screen:
 
             for i, tk in enumerate(universe):
                 tk = normalize_ticker(tk)
-                status_text.text(f"스캔 중... ({i + 1}/{len(universe)}) {tk}")
+                display_name = get_display_name(tk)
+                status_text.text(f"스캔 중... ({i + 1}/{len(universe)}) {display_name} ({tk})")
                 progress_bar.progress((i + 1) / len(universe))
 
                 try:
@@ -2852,7 +3045,7 @@ if run_screen:
 
                 except Exception as e:
                     error_count += 1
-                    error_items.append({"종목": tk, "오류": str(e)[:120]})
+                    error_items.append({"종목명": display_name, "종목코드": tk, "오류": str(e)[:120]})
                     continue
 
             progress_bar.empty()
