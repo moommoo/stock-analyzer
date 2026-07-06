@@ -8,6 +8,7 @@ import json
 import os
 import io
 import requests
+import re
 
 try:
     from pykrx import stock as krx_stock
@@ -1456,11 +1457,56 @@ def build_recent_summary(tickers):
 # 전체 종목 스크리닝 - 대상 종목 리스트 조회
 # -----------------------------
 @st.cache_data(ttl=60 * 60 * 6)
-def get_krx_universe(market: str = "ALL", sort_by_cap: bool = True):
-    """코스피/코스닥 전체 종목코드 리스트. 가능하면 시가총액 내림차순으로 정렬합니다."""
-    if krx_stock is None:
+def get_naver_market_tickers(market: str = "KOSPI"):
+    """pykrx가 막히거나 실패할 때 사용하는 국내 종목 리스트 fallback입니다.
+    네이버 시가총액 페이지는 기본적으로 시총 순서라 스크리닝 우선순위용으로도 무난합니다.
+    """
+    sosok_map = {"KOSPI": "0", "KOSDAQ": "1"}
+    sosok = sosok_map.get(market)
+    if sosok is None:
         return []
 
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+
+    tickers = []
+    seen = set()
+
+    # page 수는 시장별로 바뀌므로 넉넉히 돌리되, 새 코드가 없는 페이지가 나오면 중단합니다.
+    for page in range(1, 80):
+        try:
+            url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page={page}"
+            resp = requests.get(url, timeout=10, headers=headers)
+            resp.raise_for_status()
+            codes = re.findall(r"code=(\d{6})", resp.text)
+
+            new_count = 0
+            for code in codes:
+                if code not in seen:
+                    seen.add(code)
+                    tickers.append(code)
+                    new_count += 1
+
+            if new_count == 0:
+                break
+
+        except Exception:
+            break
+
+    return tickers
+
+
+@st.cache_data(ttl=60 * 60 * 6)
+def get_krx_universe(market: str = "ALL", sort_by_cap: bool = True):
+    """코스피/코스닥 전체 종목코드 리스트.
+    1순위 pykrx, 2순위 네이버 시가총액 페이지 fallback으로 가져옵니다.
+    Streamlit Cloud에서 pykrx/KRX가 막히는 경우에도 국내 종목 리스트가 비지 않도록 보강했습니다.
+    """
     today = get_krx_base_date()
     markets = []
 
@@ -1469,20 +1515,33 @@ def get_krx_universe(market: str = "ALL", sort_by_cap: bool = True):
     if market in ("KOSDAQ", "ALL"):
         markets.append("KOSDAQ")
 
-    tickers = []
+    tickers_by_market = {m: [] for m in markets}
 
-    for m in markets:
-        try:
-            tickers += krx_stock.get_market_ticker_list(today, market=m)
-        except Exception:
+    # 1차: pykrx
+    if krx_stock is not None:
+        for m in markets:
             try:
-                tickers += krx_stock.get_market_ticker_list(market=m)
+                tickers_by_market[m] = krx_stock.get_market_ticker_list(today, market=m)
             except Exception:
-                continue
+                try:
+                    tickers_by_market[m] = krx_stock.get_market_ticker_list(market=m)
+                except Exception:
+                    tickers_by_market[m] = []
+
+    # 2차: 네이버 시가총액 페이지 fallback
+    for m in markets:
+        if not tickers_by_market.get(m):
+            tickers_by_market[m] = get_naver_market_tickers(m)
+
+    tickers = []
+    for m in markets:
+        tickers.extend(tickers_by_market.get(m, []))
 
     tickers = list(dict.fromkeys(tickers))
 
-    if sort_by_cap and tickers:
+    # pykrx 시가총액 데이터가 가능하면 시총순으로 정렬합니다.
+    # 네이버 fallback으로 들어온 경우에는 이미 시총 페이지 순서를 따르므로 그대로 둡니다.
+    if sort_by_cap and tickers and krx_stock is not None:
         cap_map = {}
 
         for m in markets:
@@ -2634,13 +2693,22 @@ with st.expander("스크리닝 대상 / 조건 설정", expanded=True):
 
     with col_u2:
         scan_period = st.selectbox("스캔용 조회 기간", ["6mo", "1y", "2y"], index=1, key="scan_period")
-        max_scan = st.slider(
+
+        default_all_scan = universe_choice == "미국 S&P500"
+        scan_all = st.checkbox(
+            "선택한 대상 전체 스캔",
+            value=default_all_scan,
+            help="체크하면 S&P500은 약 500개 전체를 스캔합니다. 시간이 오래 걸릴 수 있습니다."
+        )
+
+        max_scan = st.number_input(
             "최대 스캔 종목 수",
             min_value=20,
-            max_value=300,
-            value=50,
+            max_value=3000,
+            value=500 if universe_choice == "미국 S&P500" else 100,
             step=10,
-            help="대상이 많을수록 시간이 오래 걸립니다. 처음에는 50개 이하를 권장합니다."
+            disabled=scan_all,
+            help="전체 스캔을 끄면 이 숫자만큼만 앞에서부터 스캔합니다."
         )
 
     with col_u3:
@@ -2712,7 +2780,8 @@ if run_screen:
         "volume_surge": cond_volume_surge,
         "bb_choice": bb_choice,
         "score_enabled": cond_score_enabled,
-        "score_threshold": score_threshold
+        "score_threshold": score_threshold,
+        "scan_all": scan_all
     }
 
     has_any_condition = any([
@@ -2732,7 +2801,7 @@ if run_screen:
             if universe_choice in ("코스피 전체", "코스닥 전체", "코스피+코스닥 전체"):
                 st.error(
                     "국내 종목 리스트를 불러오지 못했습니다. "
-                    "pykrx 미설치 또는 KRX 로그인(KRX_ID/KRX_PW 환경변수) 문제일 수 있습니다."
+                    "pykrx와 네이버 시가총액 fallback이 모두 실패했습니다. 잠시 후 다시 시도하거나 직접 입력을 사용해주세요."
                 )
             elif universe_choice == "미국 S&P500":
                 st.error("S&P500 종목 리스트를 불러오지 못했습니다.")
@@ -2751,7 +2820,11 @@ if run_screen:
             else:
                 st.error("스크리닝 대상 종목 리스트를 불러오지 못했습니다. 입력하신 종목코드를 다시 확인해주세요.")
         else:
-            universe = universe[:max_scan]
+            total_universe_count = len(universe)
+            if not scan_all:
+                universe = universe[:int(max_scan)]
+
+            st.caption(f"불러온 종목 리스트: {total_universe_count}개 / 실제 스캔 대상: {len(universe)}개")
 
             progress_bar = st.progress(0)
             status_text = st.empty()
