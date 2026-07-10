@@ -484,6 +484,23 @@ def add_indicators(df: pd.DataFrame):
     # 거래량 평균
     df["volume_ma20"] = df["volume"].rolling(20).mean()
 
+    # OBV (On-Balance Volume)
+    # 종가 상승일 거래량은 더하고, 하락일 거래량은 빼서 누적 수급 흐름을 봅니다.
+    price_direction = np.sign(df["close"].diff()).fillna(0)
+    df["obv"] = (price_direction * df["volume"].fillna(0)).cumsum()
+    df["obv_ma20"] = df["obv"].rolling(20).mean()
+
+    # CMF 20 (Chaikin Money Flow)
+    # 고가·저가 범위 안에서 종가 위치와 거래량을 결합해 자금 유입/유출을 계산합니다.
+    high_low_range = (df["high"] - df["low"]).replace(0, np.nan)
+    money_flow_multiplier = (
+        ((df["close"] - df["low"]) - (df["high"] - df["close"]))
+        / high_low_range
+    ).fillna(0)
+    money_flow_volume = money_flow_multiplier * df["volume"].fillna(0)
+    volume_sum_20 = df["volume"].rolling(20).sum().replace(0, np.nan)
+    df["cmf"] = money_flow_volume.rolling(20).sum() / volume_sum_20
+
     # ADX 14
     adx_period = 14
 
@@ -526,10 +543,9 @@ def add_indicators(df: pd.DataFrame):
     dx = 100 * (df["adx_pdi"] - df["adx_mdi"]).abs() / (df["adx_pdi"] + df["adx_mdi"])
     df["adx"] = dx.ewm(alpha=1 / adx_period, adjust=False).mean()
 
-    df[["adx", "adx_pdi", "adx_mdi"]] = df[["adx", "adx_pdi", "adx_mdi"]].replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
+    df[["adx", "adx_pdi", "adx_mdi", "obv", "obv_ma20", "cmf"]] = df[[
+        "adx", "adx_pdi", "adx_mdi", "obv", "obv_ma20", "cmf"
+    ]].replace([np.inf, -np.inf], np.nan)
 
     return df
 
@@ -709,6 +725,48 @@ def get_volume_status(latest):
         return "보통"
 
 
+def get_obv_status(df):
+    """OBV와 OBV 20일 이동평균의 관계 및 최근 교차 상태를 반환합니다."""
+    if len(df) < 2 or "obv" not in df.columns or "obv_ma20" not in df.columns:
+        return "-"
+
+    latest = df.iloc[-1]
+    prev = df.iloc[-2]
+
+    if any(pd.isna(v) for v in [latest["obv"], latest["obv_ma20"], prev["obv"], prev["obv_ma20"]]):
+        return "-"
+
+    if is_golden_cross(latest["obv"], prev["obv"], latest["obv_ma20"], prev["obv_ma20"]):
+        return "OBV 골든크로스"
+
+    if is_death_cross(latest["obv"], prev["obv"], latest["obv_ma20"], prev["obv_ma20"]):
+        return "OBV 데드크로스"
+
+    if latest["obv"] > latest["obv_ma20"]:
+        return "매집 우위"
+
+    if latest["obv"] < latest["obv_ma20"]:
+        return "분산 우위"
+
+    return "중립"
+
+
+def get_cmf_status(cmf):
+    """CMF 값으로 자금 유입·유출 강도를 구분합니다."""
+    if pd.isna(cmf):
+        return "-"
+
+    if cmf >= 0.10:
+        return "강한 자금 유입"
+    if cmf > 0:
+        return "자금 유입"
+    if cmf <= -0.10:
+        return "강한 자금 유출"
+    if cmf < 0:
+        return "자금 유출"
+    return "중립"
+
+
 def get_price_vs_ma(latest, ma_col):
     if pd.isna(latest[ma_col]):
         return "-"
@@ -852,13 +910,15 @@ POSITIVE_VALUES = {
     "골든크로스", "상방 유지", "정배열", "위", "긍정",
     "+DI 골든크로스", "+DI 우위", "상승 우위", "상승 강세",
     "과매도", "강함", "관심", "거래량 급증",
+    "OBV 골든크로스", "매집 우위", "강한 자금 유입", "자금 유입",
     "하방 지지선 근접", "밴드 수축(스퀴즈)"
 }
 
 NEGATIVE_VALUES = {
     "데드크로스", "하방 유지", "역배열", "아래", "주의",
     "-DI 우위 전환", "-DI 우위", "하락 우위", "약세",
-    "과매수", "상방 저항선 근접", "밴드 확장"
+    "과매수", "OBV 데드크로스", "분산 우위", "강한 자금 유출", "자금 유출",
+    "상방 저항선 근접", "밴드 확장"
 }
 
 
@@ -967,7 +1027,8 @@ def style_summary_table(df: pd.DataFrame):
     """최근 검색 요약표용 스타일링 (긍정/부정 컬럼 색상 강조)"""
     status_cols = [c for c in [
         "MACD", "이평배열", "5/20", "20/60", "60/120",
-        "종가/20일선", "종가/120일선", "RSI상태", "DI방향"
+        "종가/20일선", "종가/120일선", "RSI상태", "DI방향",
+        "OBV상태", "CMF상태"
     ] if c in df.columns]
 
     styler = df.style
@@ -1181,6 +1242,40 @@ def analyze_latest_signal(df: pd.DataFrame):
                 "신호": "거래량 급증",
                 "해석": "오늘 거래량이 20일 평균 거래량의 2배 이상입니다. 수급 변화가 발생했을 가능성이 있습니다.",
                 "강도": "관심"
+            })
+
+    # OBV / OBV 20일선 교차
+    if all(pd.notna(v) for v in [latest["obv"], latest["obv_ma20"], prev["obv"], prev["obv_ma20"]]):
+        if is_golden_cross(latest["obv"], prev["obv"], latest["obv_ma20"], prev["obv_ma20"]):
+            signals.append({
+                "구분": "OBV",
+                "신호": "OBV 골든크로스",
+                "해석": "OBV가 20일 이동평균선을 상향 돌파했습니다. 거래량 기반 매집 흐름이 강화되는 신호입니다.",
+                "강도": "긍정"
+            })
+        elif is_death_cross(latest["obv"], prev["obv"], latest["obv_ma20"], prev["obv_ma20"]):
+            signals.append({
+                "구분": "OBV",
+                "신호": "OBV 데드크로스",
+                "해석": "OBV가 20일 이동평균선을 하향 이탈했습니다. 거래량 기반 분산 흐름에 주의할 구간입니다.",
+                "강도": "주의"
+            })
+
+    # CMF 0선 교차
+    if pd.notna(latest["cmf"]) and pd.notna(prev["cmf"]):
+        if prev["cmf"] <= 0 < latest["cmf"]:
+            signals.append({
+                "구분": "CMF",
+                "신호": "자금 유입 전환",
+                "해석": f"CMF가 0선을 상향 돌파해 {latest['cmf']:.3f}입니다. 매수 자금 유입이 우세해지는 신호입니다.",
+                "강도": "긍정"
+            })
+        elif prev["cmf"] >= 0 > latest["cmf"]:
+            signals.append({
+                "구분": "CMF",
+                "신호": "자금 유출 전환",
+                "해석": f"CMF가 0선을 하향 이탈해 {latest['cmf']:.3f}입니다. 매도 자금 유출이 우세해지는 신호입니다.",
+                "강도": "주의"
             })
 
     return pd.DataFrame(signals)
@@ -1438,6 +1533,9 @@ def make_summary_row(ticker):
             "-DI": f"{latest['adx_mdi']:.1f}" if pd.notna(latest["adx_mdi"]) else "-",
             "ADX상태": get_adx_status(latest["adx"]),
             "DI방향": get_di_status(df),
+            "OBV상태": get_obv_status(df),
+            "CMF": f"{latest['cmf']:.3f}" if pd.notna(latest["cmf"]) else "-",
+            "CMF상태": get_cmf_status(latest["cmf"]),
             "거래량": get_volume_status(latest)
         }
 
@@ -1828,6 +1926,16 @@ def passes_screen_conditions(df: pd.DataFrame, cond: dict):
     if cond.get("volume_surge") and get_volume_status(latest) != "거래량 급증":
         return False
 
+    if cond.get("obv_bull"):
+        if pd.isna(latest["obv"]) or pd.isna(latest["obv_ma20"]):
+            return False
+        if not (latest["obv"] > latest["obv_ma20"]):
+            return False
+
+    if cond.get("cmf_enabled"):
+        if pd.isna(latest["cmf"]) or latest["cmf"] < cond.get("cmf_threshold", 0.0):
+            return False
+
     bb_choice = cond.get("bb_choice", "사용안함")
     if bb_choice != "사용안함":
         if bb_choice == "상단 돌파":
@@ -1876,6 +1984,9 @@ def build_screen_result_row(ticker: str, df: pd.DataFrame, source: str):
         "RSI상태": get_rsi_status(latest["rsi"]),
         "ADX": f"{latest['adx']:.1f}" if pd.notna(latest["adx"]) else "-",
         "DI방향": get_di_status(df),
+        "OBV상태": get_obv_status(df),
+        "CMF": f"{latest['cmf']:.3f}" if pd.notna(latest["cmf"]) else "-",
+        "CMF상태": get_cmf_status(latest["cmf"]),
         "밴드폭": f"{latest['bb_width']:.2f}%" if pd.notna(latest["bb_width"]) else "-",
         "거래량": get_volume_status(latest),
         "소스": source
@@ -2398,6 +2509,60 @@ def draw_adx_chart(df: pd.DataFrame):
     st.plotly_chart(fig, use_container_width=True)
 
 
+def draw_obv_chart(df: pd.DataFrame):
+    fig = go.Figure()
+
+    fig.add_trace(go.Scatter(
+        x=df["date"],
+        y=df["obv"],
+        mode="lines",
+        name="OBV",
+        line=dict(color="#2E86C1", width=1.8)
+    ))
+
+    fig.add_trace(go.Scatter(
+        x=df["date"],
+        y=df["obv_ma20"],
+        mode="lines",
+        name="OBV 20일선",
+        line=dict(color="#C0392B", width=1.4, dash="dash")
+    ))
+
+    fig.update_layout(
+        title="OBV / OBV 20일 이동평균",
+        xaxis_title="날짜",
+        yaxis_title="누적 거래량"
+    )
+
+    fig = apply_chart_theme(fig, height=360)
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def draw_cmf_chart(df: pd.DataFrame):
+    fig = go.Figure()
+
+    fig.add_trace(go.Bar(
+        x=df["date"],
+        y=df["cmf"],
+        name="CMF 20",
+        marker_color=np.where(df["cmf"] >= 0, "#A9CCE3", "#E6B0AA")
+    ))
+
+    fig.add_hline(y=0, line_color="#34495E", line_width=1.2, annotation_text="0선")
+    fig.add_hline(y=0.10, line_dash="dash", line_color=SUPPORT_LINE_COLOR, annotation_text="강한 유입 +0.10")
+    fig.add_hline(y=-0.10, line_dash="dash", line_color=RESISTANCE_LINE_COLOR, annotation_text="강한 유출 -0.10")
+
+    fig.update_layout(
+        title="CMF 20 (Chaikin Money Flow)",
+        xaxis_title="날짜",
+        yaxis_title="CMF",
+        yaxis_range=[-1, 1]
+    )
+
+    fig = apply_chart_theme(fig, height=340)
+    st.plotly_chart(fig, use_container_width=True)
+
+
 def draw_bb_width_chart(df: pd.DataFrame, low_ref=None, high_ref=None):
     fig = go.Figure()
 
@@ -2625,6 +2790,17 @@ if run:
             metric_card_html("DI 방향", get_di_status(df), color_value=True)
         ])
 
+        st.markdown("")
+
+        render_metric_row([
+            metric_card_html("OBV", f"{latest['obv']:,.0f}" if pd.notna(latest["obv"]) else "-",
+                              badge=get_obv_status(df)),
+            metric_card_html("OBV 20일선", f"{latest['obv_ma20']:,.0f}" if pd.notna(latest["obv_ma20"]) else "-"),
+            metric_card_html("CMF(20)", f"{latest['cmf']:.3f}" if pd.notna(latest["cmf"]) else "-",
+                              badge=get_cmf_status(latest["cmf"])),
+            metric_card_html("자금 흐름", get_cmf_status(latest["cmf"]), color_value=True)
+        ])
+
         st.markdown("### 종합 점수")
 
         if score >= 70:
@@ -2817,6 +2993,8 @@ if run:
         draw_macd_chart(df)
         draw_rsi_chart(df)
         draw_adx_chart(df)
+        draw_obv_chart(df)
+        draw_cmf_chart(df)
 
     # ---------------- 탭 5: 원본 데이터 ----------------
     with tab_data:
@@ -2835,6 +3013,9 @@ if run:
             "adx",
             "adx_pdi",
             "adx_mdi",
+            "obv",
+            "obv_ma20",
+            "cmf",
             "volume"
         ]
 
@@ -2947,6 +3128,18 @@ with st.expander("스크리닝 대상 / 조건 설정", expanded=True):
 
         cond_di_positive = st.checkbox("+DI 우위 (상승 방향성)")
         cond_volume_surge = st.checkbox("거래량 급증")
+        cond_obv_bull = st.checkbox("OBV > OBV 20일선 (매집 우위)")
+
+        cond_cmf_enabled = st.checkbox("CMF 기준 이상")
+        cmf_threshold = st.slider(
+            "CMF 임계값",
+            min_value=-0.50,
+            max_value=0.50,
+            value=0.00,
+            step=0.01,
+            disabled=not cond_cmf_enabled,
+            help="0 이상은 자금 유입 우위, +0.10 이상은 비교적 강한 유입으로 해석합니다."
+        )
 
         bb_choice = st.selectbox("볼린저밴드 조건", ["사용안함", "상단 돌파", "하단 이탈", "스퀴즈(밴드 수축)"])
 
@@ -2968,6 +3161,9 @@ if run_screen:
         "adx_threshold": adx_threshold,
         "di_positive": cond_di_positive,
         "volume_surge": cond_volume_surge,
+        "obv_bull": cond_obv_bull,
+        "cmf_enabled": cond_cmf_enabled,
+        "cmf_threshold": cmf_threshold,
         "bb_choice": bb_choice,
         "score_enabled": cond_score_enabled,
         "score_threshold": score_threshold,
@@ -2977,8 +3173,8 @@ if run_screen:
     has_any_condition = any([
         cond_rsi_enabled, cond_macd_golden, cond_macd_bull, cond_ma_align_up,
         ma_cross_choice != "사용안함", price_ma_choice != "사용안함",
-        cond_adx_enabled, cond_di_positive, cond_volume_surge,
-        bb_choice != "사용안함", cond_score_enabled
+        cond_adx_enabled, cond_di_positive, cond_volume_surge, cond_obv_bull,
+        cond_cmf_enabled, bb_choice != "사용안함", cond_score_enabled
     ])
 
     if not has_any_condition:
