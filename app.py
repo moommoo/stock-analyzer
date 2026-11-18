@@ -10,6 +10,7 @@ import io
 import requests
 import re
 from html import unescape
+from xml.etree import ElementTree
 
 try:
     from pykrx import stock as krx_stock
@@ -158,6 +159,7 @@ def get_kst_today():
     return datetime.now(timezone(timedelta(hours=9))).date()
 
 
+@st.cache_data(ttl=60 * 60)
 def get_krx_base_date():
     """주말/공휴일에도 KRX 조회가 되도록 최근 영업일을 찾습니다."""
     if krx_stock is None:
@@ -201,11 +203,7 @@ def normalize_ticker(ticker: str):
 def is_korean_ticker(ticker: str):
     ticker = normalize_ticker(ticker)
 
-    if ticker.endswith(".KS") or ticker.endswith(".KQ"):
-        base = ticker.split(".")[0]
-        return base.isdigit()
-
-    return ticker.isdigit()
+    return get_krx_code(ticker) is not None
 
 
 def get_krx_code(ticker: str):
@@ -229,7 +227,9 @@ def get_yfinance_candidates(ticker: str):
         krx_code = get_krx_code(ticker)
 
         if ticker.endswith(".KS") or ticker.endswith(".KQ"):
-            return [ticker]
+            suffix = ticker[-3:]
+            other_suffix = ".KQ" if suffix == ".KS" else ".KS"
+            return [f"{krx_code}{suffix}", f"{krx_code}{other_suffix}"]
 
         return [f"{krx_code}.KS", f"{krx_code}.KQ"]
 
@@ -286,7 +286,7 @@ def clear_recent_tickers():
 
 # -----------------------------
 # 데이터 불러오기
-# 국내는 pykrx 우선, 미국/해외는 yfinance 고정
+# 국내는 네이버 금융 HTTPS 우선, 미국/해외는 Yahoo Finance 사용
 # -----------------------------
 def load_from_pykrx(ticker: str, period: str):
     if krx_stock is None:
@@ -425,11 +425,53 @@ def load_from_yfinance(ticker: str, period: str):
     return pd.DataFrame(), f"Yahoo Finance 실패: {last_error}"
 
 
+def load_from_naver_chart(ticker: str, period: str):
+    """네이버 금융 일봉을 분석기가 사용하는 날짜·OHLCV 형식으로 변환합니다."""
+    stock_code = get_krx_code(ticker)
+    if stock_code is None:
+        return pd.DataFrame(), "네이버 금융: 국내 종목코드 없음"
+
+    start_date, end_date = get_period_dates(period)
+    try:
+        response = requests.get(
+            "https://fchart.stock.naver.com/sise.nhn",
+            params={
+                "symbol": stock_code,
+                "timeframe": "day",
+                "count": (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 1,
+                "requestType": "0",
+            },
+            timeout=(3, 8),
+        )
+        response.raise_for_status()
+        root = ElementTree.fromstring(response.content)
+        rows = [item.get("data", "").split("|") for item in root.iter("item")]
+        columns = ["date", "open", "high", "low", "close", "volume"]
+        df = pd.DataFrame([row for row in rows if len(row) == len(columns)], columns=columns)
+        if not df.empty:
+            df["date"] = pd.to_datetime(df["date"], format="%Y%m%d", errors="coerce")
+            for col in columns[1:]:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df = df.dropna()
+            df = df.loc[df["date"].between(pd.Timestamp(start_date), pd.Timestamp(end_date))]
+            df = df.drop_duplicates("date", keep="last").sort_values("date")
+            if not df.empty:
+                return df.reset_index(drop=True), "네이버 금융"
+
+        return pd.DataFrame(), "네이버 금융: 조회 기간 내 일봉 없음"
+    except (requests.RequestException, ElementTree.ParseError) as exc:
+        return pd.DataFrame(), f"네이버 금융 오류: {str(exc)[:100]}"
+
+
 @st.cache_data(ttl=60 * 5)
 def load_stock_data(ticker: str, period: str):
     ticker = normalize_ticker(ticker)
 
     if is_korean_ticker(ticker):
+        naver_df, naver_source = load_from_naver_chart(ticker, period)
+        if not naver_df.empty:
+            return naver_df, naver_source
+
         df, source = load_from_pykrx(ticker, period)
 
         if not df.empty:
@@ -440,7 +482,7 @@ def load_stock_data(ticker: str, period: str):
         if not yf_df.empty:
             return yf_df, yf_source
 
-        return pd.DataFrame(), f"국내 데이터 실패: {source} / {yf_source}"
+        return pd.DataFrame(), f"국내 데이터 실패: {naver_source} / {source} / {yf_source}"
 
     df, source = load_from_yfinance(ticker, period)
 
@@ -1586,6 +1628,8 @@ def get_naver_market_ticker_rows(market: str = "KOSPI"):
             url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page={page}"
             resp = requests.get(url, timeout=10, headers=headers)
             resp.raise_for_status()
+            if resp.encoding is None or resp.encoding.lower() == "iso-8859-1":
+                resp.encoding = "cp949"
 
             matches = re.findall(
                 r'<a[^>]+href="/item/main\.naver\?code=(\d{6})"[^>]*>(.*?)</a>',
@@ -2607,7 +2651,7 @@ def draw_bb_width_chart(df: pd.DataFrame, low_ref=None, high_ref=None):
 st.markdown("""
 <div class="app-hero">
   <h1>📈 보조지표 골든크로스 분석기</h1>
-  <p>국내 6자리 종목은 pykrx를 우선 사용하고, 미국·해외 종목은 Yahoo Finance로 조회합니다.</p>
+  <p>국내 종목은 네이버 금융을 우선 사용하고, 미국·해외 종목은 Yahoo Finance로 조회합니다.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -2664,9 +2708,17 @@ with st.sidebar:
     elif recent_choice != "직접 입력":
         default_ticker = recent_choice
 
+    # 검색·최근 목록에서 새 종목을 선택할 때만 입력칸을 갱신합니다.
+    selection = (name_query, search_selected_ticker, recent_choice)
+    if st.session_state.get("ticker_selection") != selection:
+        if search_selected_ticker or recent_choice != "직접 입력":
+            st.session_state["ticker_input"] = default_ticker
+        st.session_state["ticker_selection"] = selection
+    st.session_state.setdefault("ticker_input", "005930")
+
     ticker = st.text_input(
         "종목코드",
-        value=default_ticker,
+        key="ticker_input",
         help="국내: 005930, 009150 / 미국: AAPL, TSLA, NVDA, MSFT, QQQ, SPY"
     )
 
