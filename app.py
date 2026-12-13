@@ -444,7 +444,10 @@ def load_from_naver_chart(ticker: str, period: str):
             timeout=(3, 8),
         )
         response.raise_for_status()
-        root = ElementTree.fromstring(response.content)
+        # 네이버 차트 XML은 EUC-KR이며, ElementTree는 멀티바이트 인코딩을 직접 파싱하지 못합니다.
+        xml_text = response.content.decode("euc-kr", errors="replace")
+        xml_text = re.sub(r"^\s*<\?xml[^>]*\?>", "", xml_text, count=1)
+        root = ElementTree.fromstring(xml_text)
         rows = [item.get("data", "").split("|") for item in root.iter("item")]
         columns = ["date", "open", "high", "low", "close", "volume"]
         df = pd.DataFrame([row for row in rows if len(row) == len(columns)], columns=columns)
@@ -459,7 +462,7 @@ def load_from_naver_chart(ticker: str, period: str):
                 return df.reset_index(drop=True), "네이버 금융"
 
         return pd.DataFrame(), "네이버 금융: 조회 기간 내 일봉 없음"
-    except (requests.RequestException, ElementTree.ParseError) as exc:
+    except (requests.RequestException, ElementTree.ParseError, ValueError) as exc:
         return pd.DataFrame(), f"네이버 금융 오류: {str(exc)[:100]}"
 
 
@@ -2758,26 +2761,20 @@ with st.sidebar:
 # -----------------------------
 # 단일 종목 분석
 # -----------------------------
-if run:
-    if not ticker:
-        st.error("종목코드를 입력해주세요.")
-        st.stop()
-
+def render_single_analysis(ticker, period, lookback, sr_lookback):
     ticker = normalize_ticker(ticker)
-    add_recent_ticker(ticker)
-    recent_tickers = load_recent_tickers()
 
     df, source = load_stock_data(ticker, period)
 
     if df.empty:
         st.error(f"데이터를 불러오지 못했습니다. 종목코드를 다시 확인해주세요. 오류 내용: {source}")
-        st.stop()
+        return
 
     df = add_indicators(df)
 
     if len(df) < 2:
         st.error("분석할 데이터가 부족합니다.")
-        st.stop()
+        return
 
     if len(df) < 130:
         st.warning("120일선 분석을 위해서는 최소 120일 이상의 데이터가 필요합니다.")
@@ -3076,6 +3073,27 @@ if run:
             use_container_width=True
         )
 
+
+
+# 분석하기 버튼은 누른 순간 한 번만 True가 되므로, 분석 조건을 session_state에 저장해
+# 스크리닝 옵션 변경·다운로드 등 다른 위젯을 조작해도 결과가 사라지지 않도록 합니다.
+if run:
+    if not ticker or not ticker.strip():
+        st.error("종목코드를 입력해주세요.")
+    else:
+        normalized = normalize_ticker(ticker)
+        add_recent_ticker(normalized)
+        st.session_state["analysis_params"] = {
+            "ticker": normalized,
+            "period": period,
+            "lookback": lookback,
+            "sr_lookback": sr_lookback,
+        }
+
+analysis_params = st.session_state.get("analysis_params")
+
+if analysis_params:
+    render_single_analysis(**analysis_params)
 
 else:
     st.info("왼쪽에서 종목코드를 입력하고 분석하기 버튼을 눌러주세요.")
